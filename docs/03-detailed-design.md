@@ -1,0 +1,199 @@
+# 定期自動公開・Slack連携 詳細設計書
+
+更新日：2026-12-19 / レビュー用設計案 / [要件](01-requirements.md) / [基本設計](02-basic-design.md)
+
+実装・サービス設定は未実施。本書の「提案値」は承認前の初期案とする。公開対象の選定、時刻の許容差、権限・費用・公開範囲の確定後に実装へ進む。
+
+## 1. 実装範囲と構造
+
+初期設定したスケジュールで継続公開する。毎回のSlack予約は不要。設定変更への返信と、各回の公開結果の親投稿を分ける。
+
+| 配置案 | 責務 |
+| --- | --- |
+| `workers/radio/src/index.ts` | 公開HTTP・Slack受信・管理APIの経路分岐。管理情報を静的配信へ流さない |
+| `src/slack/` | 署名検証、本文解析、投稿・画像送信、返信先の決定 |
+| `src/site-state.ts` | サイト単位のSQLite Durable Object。定期設定・公開回・操作・ジョブの正本 |
+| `src/releases/` | 公開対象の検証、固定版の登録、R2のファイル取得 |
+| `src/schedule/` | 日本時間の週単位計算、対象版の事前固定、適用開始回の計算 |
+| `src/verification/` | Browser Run・Playwrightによる確認・撮影 |
+| `src/notifications/` | 投稿待ちキュー、再試行、結果不明の記録 |
+| `scripts/prepare-release.*` | 公開ファイル抽出、参照変換、manifest作成、認証付きアップロード |
+| `.github/workflows/schedule-operation.yaml` | 設定操作IDだけを受け取り、認証付きAPIで確定する |
+| `tests/` | 日時計算・競合・権限・版選択・投稿先・障害時の検証 |
+
+上記は追加予定の構成。既存HTML/CSS/JSの見た目を変更せず、現行の `.github/workflows/deploy.yaml` は移行完了まで保持する。公開用Worker本体の更新と、サイトのコンテンツ準備は別処理にする。
+
+## 2. 環境・認証・秘密情報
+
+| 項目 | 設計 |
+| --- | --- |
+| 本番 | 会社所有のSlackアプリ・Cloudflare環境。チャンネル `C0C604M15JT` |
+| 検証 | 別Slackアプリ・別Worker・別DO namespace・別R2。チャンネル `C0CU3HBLJE6` |
+| 許可条件 | 環境ごとにteam ID・app ID・Bot user ID・channel ID・操作を許可するuser IDを固定 |
+| WorkerのBindings | `SITE_STATE`（SQLite DO）、`RELEASES`・`CAPTURES`（非公開R2）、`BROWSER` |
+| Worker Secrets | Slack Signing Secret・Bot Token、GitHub Appの認証情報、準備用APIの環境別資格情報 |
+| Workers Builds | main準備専用のアップロード資格情報。PR用プロジェクトへ本番用Secretsを渡さない |
+| Actions→Worker | GitHub OIDCを第一案とし、既存ライブラリでissuer・audience・期限・repository・ref・workflow・eventを検証する。運用環境を確定して信頼条件を固定 |
+
+GitHub Appは対象リポジトリだけにインストールする。Worker→Actionsは短命のinstallation tokenで固定したworkflow・mainを起動する。Appの秘密鍵・認証情報はWorker Secretsへ保存し、Slackやチャットには貼らない。Actionsは `permissions: {}` を基本とし、該当jobだけ `id-token: write`、checkoutが必要なjobだけ `contents: read` を付ける。[OIDC仕様](https://docs.github.com/en/actions/reference/security/oidc)
+
+本番と検証は可能なら別のGitHub App、少なくとも許可するworkflow・OIDCのaudience・環境・Secretsを分離する。画面の環境名だけで振り分けない。
+
+## 3. データ設計
+
+サイトと環境ごとに1つのDOを使用。SQL更新はトランザクション内で行い、ネットワーク通信は外で実施する。IDは文字列、日時はUTCの整数ミリ秒、Slackの `ts` は文字列で保持する。以下は主要列で、特記がない列は必須。
+
+| テーブル | 主要列・型 | 制約・索引 |
+| --- | --- | --- |
+| `schedule_versions` | `id TEXT PK`, `schedule_id TEXT`, `generation INTEGER`, `interval_weeks INTEGER`, `weekday INTEGER`, `hour INTEGER`, `minute INTEGER`, `anchor_date TEXT`, `effective_at INTEGER`, `enabled INTEGER`, `created_by TEXT`, `operation_id TEXT` | `UNIQUE(schedule_id,generation)`。適用開始順の索引。タイムゾーンはAsia/Tokyo固定 |
+| `releases` | `id TEXT PK`, `commit_sha TEXT`, `manifest_key TEXT`, `state TEXT`, `approval_ref TEXT NULL`, `ready_at INTEGER NULL`, `assigned_run_id TEXT NULL` | `commit_sha UNIQUE`。状態はuploading/ready/rejected。ready後は不変 |
+| `publication_runs` | `id TEXT PK`, `schedule_version_id TEXT`, `planned_at INTEGER`, `cutoff_at INTEGER`, `release_id TEXT NULL`, `binding_state TEXT`, `skip_reason TEXT NULL`, `bound_at INTEGER NULL` | `UNIQUE(schedule_version_id,planned_at)`。予定日時索引、releaseの二重割当防止 |
+| `operations` | `id TEXT PK`, `event_id TEXT`, `team_id TEXT`, `channel_id TEXT`, `request_ts TEXT`, `reply_root_ts TEXT`, `actor TEXT`, `kind TEXT`, `payload_json TEXT`, `expected_generation INTEGER`, `state TEXT`, `workflow_run_id TEXT NULL`, `result_json TEXT NULL` | `event_id UNIQUE`。received/dispatching/dispatched/applied/rejected/expired。更新日時も保持 |
+| `jobs` | `id TEXT PK`, `kind TEXT`, `due_at INTEGER`, `run_id TEXT NULL`, `generation INTEGER`, `state TEXT`, `attempt INTEGER DEFAULT 0`, `lease_until INTEGER NULL` | `(state,due_at)`索引。予定準備・締切確定・確認・通知を管理 |
+| `verifications` | `id TEXT PK`, `run_id TEXT`, `attempt INTEGER`, `expected_release TEXT NULL`, `actual_release TEXT NULL`, `checked_at INTEGER`, `checks_json TEXT`, `capture_keys_json TEXT`, `error_code TEXT NULL` | `UNIQUE(run_id,attempt)`。確認失敗と通知失敗を分離 |
+| `notifications` | `id TEXT PK`, `dedupe_key TEXT`, `run_id TEXT NULL`, `operation_id TEXT NULL`, `channel_id TEXT`, `thread_ts TEXT NULL`, `slack_ts TEXT NULL`, `file_ids_json TEXT`, `state TEXT`, `attempt INTEGER` | `dedupe_key UNIQUE`。pending/sending/sent/uncertain/failed |
+| `audit_logs` | `id TEXT PK`, `operation_id TEXT NULL`, `run_id TEXT NULL`, `actor TEXT`, `action TEXT`, `result TEXT`, `created_at INTEGER`, `summary_json TEXT` | 操作／公開回と日時で検索。Tokenと本文全量は保存しない |
+| `site_config` | `id TEXT PK`, `baseline_release_id TEXT`, `public_origin TEXT`, `settings_json TEXT` | 初期公開版と運用設定。閲覧者向けAPIには返さない |
+
+`publication_runs.binding_state` はpending→boundまたはskipped。変更で未開始の回が置き換わった場合はcancelled。公開の有効性は「日時以降・bound・取消されていない」から判定し、Alarmが実行済みかどうかには依存させない。
+
+## 4. Slack APIと入力
+
+### アプリ設定
+
+- [Slack APIのアプリ管理](https://api.slack.com/apps)で本番・検証を別アプリとして管理し、会社側のアプリ共同管理者と引継ぎ担当を決める。
+- OAuth & Permissions：Bot Token Scopesは `app_mentions:read`・`chat:write`・`files:write`。必要範囲を承認して各ワークスペースへインストールし、対象チャンネルへBotを招待する。
+- Event Subscriptions：HTTPSの `POST /slack/events` をRequest URLに設定し、Bot Event `app_mention` を購読する。Socket Mode・Incoming Webhook・Slash Command・Interactivityは今回使用しない。
+- `channels:history`・`groups:history`・`users:read`・`chat:write.public` は基本構成では要求しない。team/user/channel IDは管理者から確認し、会話履歴の自動探索を行わない。
+- スコープ変更時は再承認・再インストールの要否を確認し、Token更新・失効・アプリ削除時の連絡先を記録する。
+
+メンションの受信条件は[app_mention](https://docs.slack.dev/reference/events/app_mention/)、アプリ導入の決定権は[Slackの承認設定](https://slack.com/help/articles/222386767-Manage-app-approval-for-your-workspace)を参照。実際の会社ポリシーは未確認。
+
+### 受信と定型本文
+
+1. raw bodyを使ってSlack署名と要求時刻を検証し、team・app・channel・userを照合する。Bot自身・他Bot・編集イベントは依頼にしない。URL検証要求も署名検証後に応答する。
+2. `event_id` と操作をDOへ永続化してから、3秒以内のHTTP受付応答を返す。これはSlackへの通信上の応答であり、変更完了返信とは別。保存失敗時は成功応答しない。
+3. DOのジョブを作成して受付・解析・dispatchを継続する。`waitUntil` だけに処理の存続を依存させない。同じeventの再送は同じ操作へ収束させる。[Events API](https://docs.slack.dev/apis/events-api/)
+4. `reply_root_ts = event.thread_ts ?? event.ts` を保存する。Slack時刻をfloatへ変換しない。
+
+本文は基本設計の例に従い、先頭のBotメンションを除いて1行1項目で解析する。改行と行前後の空白、コロンの半角／全角は正規化し、値は推測しない。
+
+| 項目 | 検証 |
+| --- | --- |
+| 操作 | 変更・確認・停止・再開のみ。未知・重複項目は拒否 |
+| スケジュールID | 設定済みの当該環境のIDと一致 |
+| 間隔 | 正の整数＋「週」。提案する上限は52週 |
+| 曜日・時刻 | 月曜〜日曜、00:00〜23:59。日本時間で日付と組み合わせる |
+| 適用開始日 | 実在する `YYYY-MM-DD`。変更後の曜日と一致し、変更適用時点でも未来であること |
+| 変更 | ID・適用開始日・間隔／曜日／時刻の変更1つ以上が必要。省略項目は維持 |
+| 確認／停止／再開 | 基本設計の必須項目に従う。確認でID省略時は現行設定・次回・対象版を返す |
+
+不備・受付・完了・失敗はすべて `chat.postMessage(channel, thread_ts=reply_root_ts)`。`reply_broadcast=false` とし、チャンネルへ重複表示しない。完了返信には設定の世代、変更前後、適用開始回、次回日時を含める。[スレッド返信仕様](https://docs.slack.dev/reference/methods/chat.postMessage/)
+
+## 5. スケジュール・対象版・配信
+
+### 定期日時の計算
+
+Asia/Tokyoの基準日・曜日・時刻から初回を作り、以降はローカル暦で `7 × interval_weeks` 日ずつ進めてUTC保存する。隔週の基準を現在の週番号から推測しない。停止は保存時点以降の未開始回を無効化し、再開は現在時刻より後の最初の回から始める。
+
+変更は旧世代の設定を削除せず、新しい適用開始日時付きの世代を作る。適用開始より前の既存予定は維持し、それ以降の未開始回を新世代へ置換する。既に公開時刻を過ぎた回は再割当・取消しない。競合時は世代一致を条件に更新し、不一致は409とする。
+
+未開始回の取消と、その回だけに割り当てていた未公開版の解放を同じトランザクションで行う。新しい回へ割り当て直す際は承認の有効性を再検証し、既に公開開始した版は解放・再公開しない。
+
+### 公開対象を固定する方法（承認待ちの案）
+
+公開対象の承認方法・締切・複数候補の扱いは基本設計で未確定のため、以下を実装前の判断案として提示する。
+
+- 対象のPRに「次回公開対象」を示す運用ラベル等を付け、人が承認・mainへマージした記録と対象コミットを紐付ける。PRの本文を実行コードには使わない。
+- 準備完了時に、管理APIがGitHubからマージ・承認・対象指定を照合する。ビルドが自己申告した `approved=true` だけで公開候補にしない。
+- 公開単位はそのコミットのサイト全体。特定PRのコード承認だけで、同じsnapshotに含まれる別変更まで公開承認済みとは扱わない。将来分が混在する場合の分離・全量承認を運用として確定し、確認できない候補は除外する。
+- 各回の締切時に承認済み・準備完了・未公開の候補を1つ固定する。0件または候補の競合時はskippedにする。複数変更を統合したコミットを公開する規則は、担当者の合意後に確定する。
+- 事前に固定できないまま公開日時を過ぎた回は見送り。遅れて完了した版を遡って公開しない。後続回への割当には公開対象指定の有効性を再確認する。
+
+### ファイル準備と取得
+
+1. Workers Buildsで検査・公開ファイルの抽出・manifest作成を行う。`index.html`・`backnumber.html`・`profile/`・`assets/`・`robots.txt`を許可対象とし、docs・output・Git情報・Secretsは除く。
+2. HTMLのCSS/JS/画像参照と、CSSの相対 `url()`・importを `/_releases/<release-id>/...` へ変換する。通常のページ間リンクは維持する。解決不能なローカル参照・動的参照は準備失敗とし、黙って旧版ファイルへフォールバックしない。
+3. `release_id` は完全なcommit SHAで固定。R2へ版別に保存し、manifestの一覧・サイズ・整合性を確認した後だけreadyにする。HTMLには版IDメタ情報を埋める。ready後の上書きは禁止。
+4. 各リクエストでDOからサーバー日時に有効な最新版を選ぶ。まだ有効な回がなければbaselineを返す。エラー時は503などを明示し、配信不能を見送りと混同しない。
+5. HTMLと状態はno-store。版付きassetは公開開始済みの版にだけ許可し、同一版を返す。公開前の直リンク・R2直接取得・パストラバーサルを拒否する。
+
+Workers Buildsの標準設定は自動デプロイを伴うため、準備用プロジェクトのbuild/deploy commandを本処理に合わせる。main更新で公開用Workerを `wrangler deploy` する既定設定は使わない。PR用は本番Bindings・アップロード権限を持たない独立プロジェクトとし、PRのビルド成功／失敗がPR上に表示されることを導入前に実証する。[Builds設定](https://developers.cloudflare.com/workers/ci-cd/builds/configuration/)・[GitHub連携](https://developers.cloudflare.com/workers/ci-cd/builds/git-integration/github-integration/)
+
+## 6. 管理APIとActions
+
+| 経路 | 呼出元・入力 | 結果 |
+| --- | --- | --- |
+| `POST /slack/events` | Slack署名付きイベント | 永続化後にHTTP受付応答 |
+| `PUT /internal/releases/{id}/files/{path}` | main準備専用資格情報・ファイル | 許可されたパスへアップロード。冪等 |
+| `POST /internal/releases/{id}/complete` | main準備専用資格情報・manifest・承認参照 | GitHub記録とファイル検証後にready |
+| `POST /internal/operations/{id}/apply` | 許可したActionsのOIDC・operation ID | 既存の解析済み依頼を世代検査して確定、または保存済み結果を返す |
+| `GET /internal/operations/{id}` | 同上／管理担当の認証 | 操作状態・結果・通知状態 |
+| `GET /internal/runs/{id}` | 管理担当の認証 | 公開・確認・通知を分けた詳細記録 |
+| 通常のGET/HEAD | 閲覧者 | 当該日時の公開ファイルのみ |
+
+管理用経路は通常配信より先に認証する。内部リンクは会社の閲覧権限に合わせて保護し、Slackのリンクを知っているだけでは管理APIを読めないようにする。閲覧者認証方式は本番URL・閲覧範囲確定後に決める。
+
+Actionsへの入力は `operation_id` のみ。Worker側で解析・保存した値を使用し、投稿本文や任意URL・任意コマンドをworkflowへ渡さない。workflowとrefは環境ごとに固定する。APIの受付結果と設定保存結果を区別する。[workflow_dispatchと必要権限](https://docs.github.com/en/rest/actions/workflows#create-a-workflow-dispatch-event)
+
+dispatch直前／直後の通信断で二重起動しても、同じoperation IDの適用は1回だけとする。未完了操作は期限を持ち、期限後はexpired。Actionsからの応答がなくてもDOジョブで状態を追跡し、無期限に「処理中」としない。
+
+## 7. 自動確認・通知・再試行
+
+DOのAlarmは1つなので、jobsの最も近い未処理日時へ設定する。期限到来ジョブをlease付きで取得し、実行後に次のAlarmを登録する。少なくとも1回の実行を前提に、公開回ID・設定世代・通知キーで重複を抑える。遅延したAlarmは配信時刻の切り替えには使わない。[Alarms仕様](https://developers.cloudflare.com/durable-objects/api/alarms/)
+
+| 処理 | 内容 |
+| --- | --- |
+| 予定準備 | 先の公開回を作成し、締切・確認ジョブを登録。停止中の新規公開は作らない |
+| 公開後確認 | `@cloudflare/playwright` とBROWSER Bindingを使用。専用browser contextで公開URLへアクセスし、HTTP状態・レスポンスの版ID・HTMLの版ID・主要要素・画像読み込みを確認 |
+| 撮影 | PC／スマホ幅で撮影。各撮影でも版IDを照合し、別回の版なら成功扱いにしない。途中で次回時刻を越えた場合は「確認遅延」を記録 |
+| 親投稿 | `chat.postMessage` で `thread_ts` を指定せず、その回の結果投稿を作る。tsを保存し、変更依頼への返信先と混ぜない |
+| 画像 | `files.getUploadURLExternal` → バイト送信 → `files.completeUploadExternal(channel_id, thread_ts=結果の親ts)`。file IDを記録し、再送で同じ画像を無制限に増やさない |
+| 追加結果 | 保存した親tsへ返信。本文には公開回ID・予定／取得版・確認日時・成否・エラー・公開URL・保護された詳細ログを含める |
+
+画像には公開後の内容だけを含め、R2の公開URLは作らない。HTTP 200だけでなくSlackの `ok` とエラーを検査する。429はRetry-Afterを尊重、401/権限不足・Bot未参加・削除済みチャンネルは無駄に連続再試行せず管理担当へ記録する。
+
+送信前にnotificationsへ記録し、送信成功時にSlack tsを保存する。通信断で結果が不明ならuncertainとして自動再投稿を止める。履歴取得権限を追加せず、担当者がチャンネルで公開回IDを確認し、既存tsの登録または明示再送を行う。通常時の重複防止と、通信断時の厳密なexactly-once保証を混同しない。
+
+[PlaywrightのCloudflare用設定](https://developers.cloudflare.com/browser-run/playwright/)・[画像送信](https://docs.slack.dev/reference/methods/files.getUploadURLExternal/)・[スレッドへのファイル共有](https://docs.slack.dev/reference/methods/files.completeUploadExternal/)
+
+## 8. エラー・提案する運用値
+
+| 状況 | 処理 |
+| --- | --- |
+| 不正形式／権限なし | 400/403相当を記録。署名不正は返信せず拒否。正当なイベントの入力不備は依頼スレッドへ案内 |
+| 設定が存在しない／世代競合 | 404/409。最新設定の確認を案内し、上書きしない |
+| 適用開始時刻を超過／操作期限切れ | 422相当。適用せず、未来日時での再依頼を案内 |
+| 対象版なし／準備失敗／事前割当不能 | その回を見送り、旧版維持。新規公開の成功にはしない |
+| DO／R2取得失敗 | 503等の障害と記録。正常な見送りとは分ける |
+| チェック／撮影／通知失敗 | 個別に記録・再試行し、公開版を自動停止・巻き戻ししない |
+
+提案値：公開回を先8回作成、割当締切30分前、確認開始1分後、PC幅1440×900／スマホ幅390×844、1確認60秒、通信再試行は最大3回、操作期限10分、画像・結果保持30日。**これらは合意前の値で、公開遅延の許容値とは別。** Workers Logsのプラン上の保持期間と整合させ、期限前の未公開版・復旧用現行版を自動削除しない。CloudflareのBrowser同時実行・CPU・保存量・料金上限を検証して見積もる。
+
+## 9. 必要な権限と事前確認
+
+- **Slack管理者**：会社のカスタムアプリ導入可否、承認者、スコープ承認、Bot招待、アプリの共同管理者、会社所有への引継ぎ。
+- **Slack API**：上記3 scopes、Bot TokenとSigning Secret、Request URL、app_mention購読、team/app/Bot/user/channel ID、private channelやファイル共有制限、スコープ変更時の再承認。
+- **GitHub管理者**：Workers Builds用GitHub連携と専用GitHub Appの対象repoへのインストール、Actionsの利用許可、workflow編集・Secrets／Variables設定、Ruleset・必須チェック・Copilot設定を変更できる担当者。
+- **GitHub API**：専用Appは `Actions: write`（起動・状態照会）、`Contents: read`・`Pull requests: read`（公開承認の照合案）。Checksの追加権限は、BuildsのPR結果表示の不足を補う実装が必要な場合に改めて承認する。リポジトリへのwriteや全repoアクセスを当然には要求しない。
+- **Cloudflare管理者**：会社所有アカウントと管理担当、Workers／DO／R2／Browser Runの作成・Binding・Secrets設定・Logs閲覧、Builds接続、契約・利用上限・支払担当。
+- **Cloudflare API**：デプロイ用は対象アカウントのWorkers Scripts編集、必要なR2作成権限等に限定する。独自ドメインを採用する場合だけ該当ZoneのDNS・Workers Routesの権限も確認する。実行時はBindingsを使い、管理用API TokenをSlackやActionsの設定操作jobへ渡さない。[権限一覧](https://developers.cloudflare.com/fundamentals/api/reference/permissions/)
+- **ログ閲覧者**：Slackメンバー全員が詳細ログまで閲覧する必要があるか。Cloudflare管理権限と、結果の閲覧権限は分ける。
+- **運用責任者**：曜日・時刻・間隔・基準日、公開対象の承認／締切／競合時の扱い、許容する時刻差、停止・復旧担当、URL・閲覧範囲、画像保存期間、費用上限。
+
+本書は必要条件の整理であり、実際の付与状態を確認したものではない。管理者権限を作業者全員へ付けるのではなく、設定を管理者が代行する方法も選べる。API Token・Secretそのものをヒアリング回答やIssueへ記載しない。
+
+## 10. 検証と導入条件
+
+| 対象要件 | 検証すること |
+| --- | --- |
+| F1・F3・F6 | 人の操作なしで2回以上継続。締切直前後、対象なし、複数候補、準備失敗、未来ファイルの直リンク、同時アクセスでも予定版が一貫する |
+| F2・F4・F5・F7 | 親投稿／スレッド内からの依頼、入力不備、変更・停止・再開、Actions遅延、旧世代、設定変更境界、受付と完了の区別 |
+| F8 | 別team・channel・user・Bot・偽装リクエスト、OIDC条件不一致、同じevent／operationの再送、本番と検証の混線を拒否 |
+| F10・F11 | 追加pushで再レビュー・再検証。最新コミットの失敗・未完了をマージ条件で見落とさない。PRへ本番Secretsを渡さない |
+| F12 | 予定版と取得版の不一致、主要画像失敗、スマホ撮影失敗、429、Token失効、送信結果不明、親投稿の重複、変更依頼スレッドへの誤送信を検出 |
+| F9 | 既存全ページ・リンク・相対参照の回帰、会社Slack承認、権限引継ぎ、費用・時刻差の実測、本番移行と復旧の手順確認 |
+
+移行は旧版のbaseline登録→検証用環境の合格→本番の設定レビュー→承認済み手順で切り替え→確認→旧Pages公開手順の停止・README整合の順とする。本番変更・push・公開は別途指示を受けて行う。
+
+実装開始前の要決定事項は、公開対象の承認・選定規則、初期スケジュール、公開URL・閲覧制御、権限と契約、提案値の合意、Workers BuildsのPR結果表示と準備処理の実証。本書の作成だけをもって設計承認済みとは扱わない。
