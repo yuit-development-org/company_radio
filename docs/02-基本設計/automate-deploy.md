@@ -1,6 +1,6 @@
 # 定期自動公開・Slack連携 基本設計書
 
-更新日：2026-12-19 / 設計案 / [要件定義書](01-requirements.md) / [詳細設計書](03-detailed-design.md)
+更新日：2026-12-23 / 設計案 / [要件定義書](../01-要件定義/automate-deploy.md) / [詳細設計書](../03-詳細設計/automate-deploy.md)
 
 ## 1. 構成
 
@@ -8,7 +8,7 @@
 
 ```mermaid
 flowchart LR
-    P[PR作成・追加push] --> C[Copilotレビュー・Workers Builds検証]
+    P[PR作成・追加push] --> C[利用条件を満たす場合のAIレビュー・必須のBuilds検証]
     C --> H[担当者が確認・承認・マージ]
     H --> G[GitHub main]
     G --> A[Workers Buildsで事前準備]
@@ -32,13 +32,15 @@ flowchart LR
 | Slack Events API / Block Kit | Botメンション付きの定型本文を受信し、結果をチャンネルへ読みやすく投稿する |
 | Durable Objects / SQLite | 定期設定・各公開回・配信対象・操作結果を一貫して管理する |
 | R2 Binding | 版ごとのファイルを非公開で保存・取得する |
-| GitHub Copilot code review | PRの差分レビューと修正案の提示を自動化する |
+| GitHub Copilot code review | 追加費用のない契約・利用枠を確認できた場合にPRレビューを自動化する。利用不可時は人がレビューする |
 | Workers Builds | GitHubと連携し、PR検証とマージ後のファイル準備をCloudflareで実行する |
 | GitHub Actions | 検証済みの依頼でスケジュール変更・停止・再開・状態確認を実行する。毎回の公開では起動せず、時刻の切り替えにも使用しない |
 | Browser Run / Playwright | 公開サイトの自動チェックとPC・スマホの画面撮影をCloudflareで行う |
 | GitHub | ソースコード、PR、承認・マージを管理する |
 
 本改修の公開先はGitHub PagesからWorkersへ移す。GitHub ActionsによるPR検証・ファイル準備はWorkers Buildsで代替する。移行時の既存Pages公開停止は、本番切り替え手順で扱う。
+
+開発・運用は追加費用なしを条件とする。Slackは無料プラン、Cloudflare・GitHubは確認済みの無料枠内で利用し、有料契約や従量課金の超過利用は行わない。上限・保持量・再試行を管理し、超過前に該当処理を停止する。停止した確認・撮影は未実施と記録する。配信を含めて費用の発生を防げることが本番導入の条件であり、現時点で保証済みとは扱わない。
 
 ## 2. Slackの投稿・操作
 
@@ -60,7 +62,6 @@ Bot表示名は未定。定期スケジュールを初期設定し、通常の�
 
 ```text
 【検証】スケジュールを変更しました
-スケジュールID：S-001
 変更前：毎週 金曜 17:30 → 変更後：隔週 金曜 12:00
 基準日・適用開始日：2027-01-08（日本時間）
 次回公開：2027-01-08 12:00（日本時間）
@@ -72,12 +73,11 @@ Bot表示名は未定。定期スケジュールを初期設定し、通常の�
 
 ### 定型本文の書式案
 
-動画・詳細設計では以下を基準とする。Bot名・項目名の最終表記は実装前に確定する。
+入力書式は以下を基準とする。Bot名・項目名の最終表記は実装前に確定する。
 
 ```text
 @公開Bot
 操作: 変更
-スケジュールID: S-001
 間隔: 2週
 曜日: 金曜
 時刻: 12:00
@@ -88,9 +88,11 @@ Bot表示名は未定。定期スケジュールを初期設定し、通常の�
 
 | 操作 | 必須項目 | 任意項目 |
 | --- | --- | --- |
-| 変更 | 操作・スケジュールID・適用開始日・変更する項目を1つ以上 | 間隔・曜日・時刻のうち変更する項目 |
-| 停止・再開 | 操作・スケジュールID | なし。再開時の次回日時を返信する |
-| 確認 | 操作 | スケジュールID。省略時は現在の設定・次回日時・公開対象を表示 |
+| 変更 | 操作・適用開始日・変更する項目を1つ以上 | 間隔・曜日・時刻のうち変更する項目 |
+| 停止・再開 | 操作 | なし。再開時の次回日時を返信する |
+| 確認 | 操作 | なし。現在の設定・次回日時・公開対象を表示 |
+
+対象スケジュールはサイト・環境ごとに内部で特定する。利用者はスケジュールIDを入力しない。現在のローカル実装は入力チェックと内容の返信までで、設定の参照・更新は未接続。
 
 入力項目は操作ごとに限定し、未指定の項目は維持する。形式不正・未知の項目・重複項目・対象不明は実行せず、依頼スレッドへ訂正案内を返信する。定期設定の初回登録は導入時に行い、各公開回での登録依頼は不要とする。
 
@@ -100,9 +102,9 @@ Bot表示名は未定。定期スケジュールを初期設定し、通常の�
 
 ### PR作成からマージ
 
-1. main宛ての通常PR作成・ドラフト解除でCopilotレビューを自動依頼し、追加push時の再レビューも有効にする。設定はリポジトリのRulesetで管理する。
+1. Copilotを追加費用なしで利用できる契約・利用枠が確認できた場合、main宛ての通常PR作成・ドラフト解除で自動レビューを依頼し、追加push時の再レビューも有効にする。設定はリポジトリのRulesetで管理する。利用不可・上限到達時は未実施と記録し、人がレビューする。
 2. Workers BuildsのPR用ビルドで構文・ローカル参照先・実装したテストを自動検証し、結果をGitHubのPRに表示する。PR用とmain用のビルド設定・認証情報を分離し、PR検証には本番用の書き込み権限を渡さない。PR検証では公開処理を実行しない。
-3. Copilotが不具合の懸念点と修正案を提示し、担当者が採否を判断する。修正後は再レビュー・再検証する。
+3. Copilotを利用する場合は、不具合の懸念点と修正案の採否を担当者が判断する。修正後は利用枠内で再レビューし、自動検証は必ず再実行する。
 4. 担当者が最新コミットに対する結果と実際の表示・意図を確認し、承認してマージする。
 
 AIは一次レビューと修正提案、CIは機械的な検証を担当する。AIの指摘がないことだけで承認・自動マージする構成にはしない。既存の承認要件を維持し、AIによる無人の修正コミットは今回の対象に含めない。
@@ -124,10 +126,12 @@ Workers Buildsにはファイル保存・準備完了登録の処理を組み込
 1. Slack署名、要求時刻、許可したワークスペース・チャンネルID・公開担当の権限を確認する。Bot自身や他のBotの投稿は操作依頼として扱わない。
 2. Slackイベントへ3秒以内に受付応答を返す。メンションを除いた本文から定型項目を解析し、操作・必須項目・値を検証する。不備があればActionsを起動せず訂正案内を投稿する。
 3. 検証済みの操作ID・環境・入力値・対象設定の世代・チャンネルID・返信先の親投稿IDを保存し、固定した設定操作用ワークフローをworkflow_dispatchで起動する。受付は依頼と同じスレッドへ返信し、設定保存完了とは表示しない。
-4. Actionsは操作IDで認証付きAPIを呼ぶ。Durable Objectで定期設定・適用開始回・世代を再検査し、設定更新と操作結果を原子的に保存する。待機中に適用開始時刻を過ぎた依頼は拒否する。過去の公開回は書き換えない。
+4. Actionsは操作IDで認証付きAPIを呼ぶ。Durable Objectで定期設定・適用開始回・世代を再検査し、設定更新と操作結果を原子的に保存する。変更後の初回の割当締切に到達した依頼は、受付後の待機中に到達した場合も含めて変更全体を拒否し、旧設定・予定を維持する。過去の公開回は書き換えない。
 5. 結果をWorkersへ認証付きで返し、保存した返信先の `thread_ts` で依頼と同じスレッドへ返信する。変更前後・適用開始回・次回日時・Actions実行URLを添える。入力不備・失敗・状態照会も同じ返信先に統一する。
 
 操作IDで再送・再実行を重複反映しない。別操作で設定が更新された場合は古い依頼で上書きしない。変更対象の未開始回と確認予定を同時に更新し、旧世代の実行を無効化する。停止中は旧版を維持し、再開で過去回をまとめて公開しない。
+
+変更は受付時と保存時の両方で締切を確認する。締切以降は変更を一部だけ適用せず、理由と受付可能な次の日時を依頼スレッドへ返信する。再開は必要な準備時間を確保できる次の回からとし、その日時を明示する。停止・状態確認には準備時間の制限を設けない。
 
 返信失敗と設定保存失敗を区別し、通知の再試行で設定を二重適用しない。状態照会で保存結果を確認できるようにする。
 
@@ -167,6 +171,7 @@ Slackイベントの再送とActionsの再実行を同じ操作IDへ収束させ
 | PublicationRun | 公開回ID、設定の世代、予定日時、事前固定した版、公開／見送り状態、結果の親投稿ID。Durable Object |
 | Operation / AuditLog | 操作ID、環境、操作者、チャンネルID、依頼の親投稿ID（thread_ts）、入力、設定の世代、結果、日時。Durable Object |
 | Verification | 確認ID、公開回ID、予定版・取得版、確認日時、チェック結果、エラー・画像・ログ参照、通知結果。Durable Object。画像は非公開R2 |
+| UsageBudget | サービス・計測単位・期間ごとの利用上限、予約量・消費量。Durable Object。実行前に枠を確保する |
 | 公開ファイル | `releases/<release-id>/...` のように版ごとにR2へ保存 |
 
 日時はUTC保存・日本時間表示。各回の事前作成範囲・保持期間・整理方法は要確定。準備・設定保存・公開・確認・通知を分け、状態の正本はDurable Objectとする。環境と公開回IDで結果投稿を一意に管理し、送信結果が不明な場合も記録して無制限に親投稿を再作成しない。重複防止と投稿失敗の復旧方法は詳細設計で定める。
@@ -185,6 +190,8 @@ Slackイベントの再送とActionsの再実行を同じ操作IDへ収束させ
 
 検証と本番はデータ・Secretsを分離する。検証用URLは `workers.dev` を候補とし、本番URL・閲覧制御は要確定。既存の `github.io` のURLをそのままWorkersで配信できるとは扱わない。
 
+Cloudflareは会社が承認した管理環境を使用する。会社管理・個人管理のどちらとするか、所有者・管理担当・引継ぎ方法は未確定。認証情報は承認された環境のWorkers Secretsで管理する。
+
 Slackの検証・本番は別ワークスペースとして設定し、認証情報・許可するteam ID／user ID・投稿先チャンネルを環境ごとに管理する。team IDは導入時に実値を確認する。検証は検証用Worker・Durable Objects・R2だけを使用し、本番の予約・公開ファイルを変更しない。環境を越えた操作を拒否し、検証結果が本番チャンネルへ投稿されないことも確認する。
 
 基準となる現行版を登録し、スマホ操作・連続する定期公開・時刻境界・対象なしの見送り・権限・同時操作・キャッシュ・障害復旧・依頼スレッドと各回の結果投稿の分離を検証する。合意した本番環境でも確認し、リンクと運用手順を更新して引き継ぐ。
@@ -201,7 +208,7 @@ Slackの検証・本番は別ワークスペースとして設定し、認証情
 | F7 | 定型本文の「確認」、状態照会と依頼スレッドへの返信 |
 | F8 | 権限検証、Operation / AuditLog |
 | F9 | 本番確認、復旧手順、運用引き継ぎ |
-| F10 | Copilotの自動レビュー・追加push時の再レビュー |
+| F10 | 利用条件確認後のCopilotレビュー・再レビュー、未実施時の人によるレビュー |
 | F11 | Workers BuildsによるPR検証・PR上の結果表示 |
 | F12 | 公開後チェック・画像通知、PublicationRunの親投稿と追加返信、Verification、Browser Run、Workers Logs |
 
@@ -210,4 +217,5 @@ Slackの検証・本番は別ワークスペースとして設定し、認証情
 - Slack：[メンション受信](https://docs.slack.dev/reference/events/app_mention/) / [署名検証](https://docs.slack.dev/authentication/verifying-requests-from-slack/) / [画像アップロード](https://docs.slack.dev/reference/methods/files.getUploadURLExternal/)
 - Cloudflare：[Workers Builds設定](https://developers.cloudflare.com/workers/ci-cd/builds/configuration/) / [GitHub連携](https://developers.cloudflare.com/workers/ci-cd/builds/git-integration/github-integration/) / [Durable Objects](https://developers.cloudflare.com/durable-objects/api/sqlite-storage-api/) / [R2の整合性](https://developers.cloudflare.com/r2/reference/consistency/) / [時刻API](https://developers.cloudflare.com/workers/runtime-apis/performance/)
 - Cloudflare：[Playwright](https://developers.cloudflare.com/browser-run/playwright/) / [Alarm](https://developers.cloudflare.com/durable-objects/api/alarms/) / [Workers Logs](https://developers.cloudflare.com/workers/observability/logs/workers-logs/)
+- 利用枠：[R2料金・無料枠](https://developers.cloudflare.com/r2/pricing/) / [Browser Run料金・無料枠](https://developers.cloudflare.com/browser-run/pricing/) / [Copilotレビューの利用条件](https://docs.github.com/en/copilot/concepts/agent-capabilities/agent-powered-workflows-and-operations/code-review)
 - GitHub：[Copilot自動レビューの設定](https://docs.github.com/en/copilot/how-tos/copilot-on-github/set-up-copilot/configure-code-review) / [ワークフロー起動API](https://docs.github.com/en/rest/actions/workflows#create-a-workflow-dispatch-event)

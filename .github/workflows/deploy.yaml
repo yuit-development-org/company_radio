@@ -32,11 +32,30 @@ jobs:
       - name: Setup Pages
         uses: actions/configure-pages@v5
 
-      # company_radio直下のHTML/CSS/JSなどを公開用にまとめる
+      # 許可したサイト用ファイルだけを別ディレクトリへ集める
+      - name: Prepare public files
+        shell: python
+        run: |
+          import os
+          import shutil
+          from pathlib import Path
+
+          destination = Path(os.environ["RUNNER_TEMP"]) / "radio-site"
+          destination.mkdir()
+          for name in ("index.html", "backnumber.html", "robots.txt", "profile", "assets"):
+              source = Path(name)
+              entries = [source, *source.rglob("*")] if source.is_dir() else [source]
+              if any(entry.is_symlink() for entry in entries):
+                  raise RuntimeError(f"Symbolic links are not allowed: {name}")
+              if source.is_dir():
+                  shutil.copytree(source, destination / name)
+              else:
+                  shutil.copy2(source, destination / name)
+
       - name: Upload site
         uses: actions/upload-pages-artifact@v4
         with:
-          path: "."
+          path: ${{ runner.temp }}/radio-site
 
       # GitHub Pagesへ公開
       - name: Deploy
