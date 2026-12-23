@@ -8,7 +8,7 @@
 
 ```mermaid
 flowchart LR
-    P[PR作成・追加push] --> C[利用条件を満たす場合のAIレビュー・必須のBuilds検証]
+    P[PR作成・追加push] --> C[Workers Buildsで自動検証]
     C --> H[担当者が確認・承認・マージ]
     H --> G[GitHub main]
     G --> A[Workers Buildsで事前準備]
@@ -20,7 +20,7 @@ flowchart LR
     W --> R[R2：非公開ファイル保管]
     U[閲覧者] --> W
     W -->|日時に応じた内容| U
-    W -->|公開後確認| B[Browser Run・Playwright]
+    W -.->|安定稼働後に追加| B[Browser Run・Playwright]
     B -->|チェック結果・PC／スマホ画像| W
     W -->|変更結果：依頼スレッドへ返信| S
     W -->|公開結果：各回の新しい親投稿| S
@@ -32,10 +32,9 @@ flowchart LR
 | Slack Events API / Block Kit | Botメンション付きの定型本文を受信し、結果をチャンネルへ読みやすく投稿する |
 | Durable Objects / SQLite | 定期設定・各公開回・配信対象・操作結果を一貫して管理する |
 | R2 Binding | 版ごとのファイルを非公開で保存・取得する |
-| GitHub Copilot code review | 追加費用のない契約・利用枠を確認できた場合にPRレビューを自動化する。利用不可時は人がレビューする |
 | Workers Builds | GitHubと連携し、PR検証とマージ後のファイル準備をCloudflareで実行する |
 | GitHub Actions | 検証済みの依頼でスケジュール変更・停止・再開・状態確認を実行する。毎回の公開では起動せず、時刻の切り替えにも使用しない |
-| Browser Run / Playwright | 公開サイトの自動チェックとPC・スマホの画面撮影をCloudflareで行う |
+| Browser Run / Playwright | 初回リリースの安定稼働後に、画面の自動テスト・PC／スマホ撮影を追加する |
 | GitHub | ソースコード、PR、承認・マージを管理する |
 
 本改修の公開先はGitHub PagesからWorkersへ移す。GitHub ActionsによるPR検証・ファイル準備はWorkers Buildsで代替する。移行時の既存Pages公開停止は、本番切り替え手順で扱う。
@@ -55,7 +54,7 @@ Bot表示名は未定。定期スケジュールを初期設定し、通常の�
 | 操作 | 変更時にBotメンション＋定型本文を送信する。本文・権限を検証して設定操作用Actionsを起動する |
 | 入力・確認 | 担当者は送信前に本文を確認する。投稿・受付・入力不備・処理結果はチャンネルで確認する。自然言語の依頼を推測して実行しない |
 | 変更依頼への返信 | 受付・入力不備・変更完了・失敗・状態確認は、依頼の親投稿と同じスレッドへ返信する。スレッド内の依頼なら元の親を引き継ぐ |
-| 公開結果の投稿 | 公開回ごとに独立した新しい親投稿を作り、成否・確認日時・対象版・チェック結果・画像・公開URL・詳細ログを共有する。変更依頼のスレッドには投稿しない |
+| 公開結果の投稿 | 公開回ごとに独立した新しい親投稿を作り、成否・確認日時・対象版・確認結果・公開URL・詳細ログを共有する。画像は安定稼働後に追加する。変更依頼のスレッドには投稿しない |
 | 追加結果 | 再試行や画像の追加は、その公開回の結果スレッドへまとめる。新たな親投稿を重複作成しない |
 
 変更依頼と同じスレッドへの返信例：
@@ -102,12 +101,11 @@ Bot表示名は未定。定期スケジュールを初期設定し、通常の�
 
 ### PR作成からマージ
 
-1. Copilotを追加費用なしで利用できる契約・利用枠が確認できた場合、main宛ての通常PR作成・ドラフト解除で自動レビューを依頼し、追加push時の再レビューも有効にする。設定はリポジトリのRulesetで管理する。利用不可・上限到達時は未実施と記録し、人がレビューする。
-2. Workers BuildsのPR用ビルドで構文・ローカル参照先・実装したテストを自動検証し、結果をGitHubのPRに表示する。PR用とmain用のビルド設定・認証情報を分離し、PR検証には本番用の書き込み権限を渡さない。PR検証では公開処理を実行しない。
-3. Copilotを利用する場合は、不具合の懸念点と修正案の採否を担当者が判断する。修正後は利用枠内で再レビューし、自動検証は必ず再実行する。
-4. 担当者が最新コミットに対する結果と実際の表示・意図を確認し、承認してマージする。
+1. Workers BuildsのPR用ビルドで構文・ローカル参照先・実装したテストを自動検証し、結果をGitHubのPRに表示する。PR用とmain用のビルド設定・認証情報を分離し、PR検証には本番用の書き込み権限を渡さない。PR検証では公開処理を実行しない。
+2. 担当者が変更内容をレビューする。修正・追加push後は担当者が差分を再確認し、自動検証を再実行する。
+3. 担当者が最新コミットに対する結果と実際の表示・意図を確認し、承認してマージする。
 
-AIは一次レビューと修正提案、CIは機械的な検証を担当する。AIの指摘がないことだけで承認・自動マージする構成にはしない。既存の承認要件を維持し、AIによる無人の修正コミットは今回の対象に含めない。
+担当者がレビュー・修正判断を行い、CIが機械的な検証を担当する。自動チェックの成功だけで承認・自動マージする構成にはせず、既存の承認要件を維持する。
 
 ### 事前準備
 
@@ -117,7 +115,9 @@ AIは一次レビューと修正提案、CIは機械的な検証を担当する�
 
 準備済みの版は上書きしない。資料・管理情報は公開ファイルに含めない。準備だけでは公開されない。
 
-次回公開対象として承認済み・準備完了の版を、公開前にシステムが公開回へ割り当てて固定する。担当者は毎回Slackで予約しない。公開対象の承認記録・確定締切・複数候補の選定規則は要確定。未準備・対象なし・候補を確定できない回は旧版を維持し、見送りを記録・通知する。締切後に準備できた版をその回へ遅れて割り当てず、公開済み版を次回の新規公開対象にしない。
+次回公開対象の準備・確定締切は公開予定時刻の30分前とする。通常承認は指定担当者2名のうち1名で成立し、緊急時は担当者による承認省略・自己承認を認める。緊急時も必須の自動チェックを通過させ、実行者・日時・理由を記録する。以下の「承認済み」は、この通常承認または記録済みの緊急例外を満たすことを指す。承認記録の方式・複数候補の選定規則は要確定。
+
+承認済み・準備完了の版をシステムが公開回へ割り当てて固定する。担当者は毎回Slackで予約しない。未準備・対象なし・候補を確定できない回は旧版を維持し、見送りを記録・通知する。締切後に準備できた版をその回へ遅れて割り当てず、公開済み版を次回の新規公開対象にしない。
 
 Workers Buildsにはファイル保存・準備完了登録の処理を組み込み、マージ直後に公開先の版を切り替えない。配信・Slack操作を担うWorker本体のデプロイは、サイトのコンテンツ更新と分けて管理する。PR検証用とmain準備用のビルドは別プロジェクトとして権限を分離し、詳細設定は詳細設計で定める。
 
@@ -146,7 +146,11 @@ Slackイベントの再送とActionsの再実行を同じ操作IDへ収束させ
 
 設定変更は保存時点で未開始の適用対象回へ反映し、同時刻の配信判定と直列化する。公開済みの内容を戻す操作は復旧として扱う。
 
+公開遅延は予定時刻から30分程度を許容する。大規模障害時は停止・見送りを認めるが、公開準備の締切は延長しない。
+
 ### 公開後の自動チェック・画像通知
+
+初回はHTTP応答・予定版の簡易確認と、画像なしの結果通知を行い、画面は担当者が確認する。以下のPlaywrightによる画面の自動テスト・撮影・画像送信は、初回リリースの安定稼働後に追加する。
 
 1. 各公開回の確認をDurable ObjectsのAlarmで起動する。設定変更・停止時は確認予定も更新し、公開回ID・設定の世代を照合して旧予定を無効化する。Alarmの遅延は通知の遅延として扱い、配信切り替えには使用しない。見送りも同じ公開回IDで記録・通知する。
 2. Browser Run上のPlaywrightで当該環境の公開URLへアクセスし、正常応答・ページの版IDと予定版の一致・主要要素の表示・主要画像の読み込みを確認する。
@@ -184,7 +188,7 @@ Slackイベントの再送とActionsの再実行を同じ操作IDへ収束させ
 - 不正入力・未準備の版・競合は保存せず、修正方法を返す。
 - 再送信には保存済みの結果を返し、古い要求で新しい公開内容を上書きしない。
 - 状態やファイルを取得できない場合は失敗を明示する。日時後に旧版を返し続けて成功扱いにしない。
-- 操作・失敗の追跡に必要な記録と復旧手順を整える。公開後確認・画像通知は実施し、継続監視・Slackからのロールバックは採否確定後に設計する。
+- 操作・失敗の追跡に必要な記録と復旧手順を整える。画像通知は安定稼働後に追加し、継続監視・Slackからのロールバックは採否確定後に設計する。
 
 ## 6. 本番提供・確認
 
@@ -195,6 +199,8 @@ Cloudflareは会社が承認した管理環境を使用する。会社管理・�
 Slackの検証・本番は別ワークスペースとして設定し、認証情報・許可するteam ID／user ID・投稿先チャンネルを環境ごとに管理する。team IDは導入時に実値を確認する。検証は検証用Worker・Durable Objects・R2だけを使用し、本番の予約・公開ファイルを変更しない。環境を越えた操作を拒否し、検証結果が本番チャンネルへ投稿されないことも確認する。
 
 基準となる現行版を登録し、スマホ操作・連続する定期公開・時刻境界・対象なしの見送り・権限・同時操作・キャッシュ・障害復旧・依頼スレッドと各回の結果投稿の分離を検証する。合意した本番環境でも確認し、リンクと運用手順を更新して引き継ぐ。
+
+設計者不在でも運用できるよう、共同管理・操作／保守手順を整備し、担当者へ実際の操作とメンテナンス方法をレクチャーする。引き継ぎは設計者以外の担当者による実操作で確認する。
 
 完成範囲と運用条件の確定後に、詳細設計・実装・検証・本番移行を含めて見積もる。
 
@@ -208,14 +214,13 @@ Slackの検証・本番は別ワークスペースとして設定し、認証情
 | F7 | 定型本文の「確認」、状態照会と依頼スレッドへの返信 |
 | F8 | 権限検証、Operation / AuditLog |
 | F9 | 本番確認、復旧手順、運用引き継ぎ |
-| F10 | 利用条件確認後のCopilotレビュー・再レビュー、未実施時の人によるレビュー |
 | F11 | Workers BuildsによるPR検証・PR上の結果表示 |
-| F12 | 公開後チェック・画像通知、PublicationRunの親投稿と追加返信、Verification、Browser Run、Workers Logs |
+| F12 | 初回はHTTP応答・版ID確認と結果通知。画像通知・Browser Runは安定稼働後に追加 |
 
 ## 参考仕様
 
 - Slack：[メンション受信](https://docs.slack.dev/reference/events/app_mention/) / [署名検証](https://docs.slack.dev/authentication/verifying-requests-from-slack/) / [画像アップロード](https://docs.slack.dev/reference/methods/files.getUploadURLExternal/)
 - Cloudflare：[Workers Builds設定](https://developers.cloudflare.com/workers/ci-cd/builds/configuration/) / [GitHub連携](https://developers.cloudflare.com/workers/ci-cd/builds/git-integration/github-integration/) / [Durable Objects](https://developers.cloudflare.com/durable-objects/api/sqlite-storage-api/) / [R2の整合性](https://developers.cloudflare.com/r2/reference/consistency/) / [時刻API](https://developers.cloudflare.com/workers/runtime-apis/performance/)
 - Cloudflare：[Playwright](https://developers.cloudflare.com/browser-run/playwright/) / [Alarm](https://developers.cloudflare.com/durable-objects/api/alarms/) / [Workers Logs](https://developers.cloudflare.com/workers/observability/logs/workers-logs/)
-- 利用枠：[R2料金・無料枠](https://developers.cloudflare.com/r2/pricing/) / [Browser Run料金・無料枠](https://developers.cloudflare.com/browser-run/pricing/) / [Copilotレビューの利用条件](https://docs.github.com/en/copilot/concepts/agent-capabilities/agent-powered-workflows-and-operations/code-review)
-- GitHub：[Copilot自動レビューの設定](https://docs.github.com/en/copilot/how-tos/copilot-on-github/set-up-copilot/configure-code-review) / [ワークフロー起動API](https://docs.github.com/en/rest/actions/workflows#create-a-workflow-dispatch-event)
+- 利用枠：[R2料金・無料枠](https://developers.cloudflare.com/r2/pricing/) / [Browser Run料金・無料枠](https://developers.cloudflare.com/browser-run/pricing/)
+- GitHub：[ワークフロー起動API](https://docs.github.com/en/rest/actions/workflows#create-a-workflow-dispatch-event)
